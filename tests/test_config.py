@@ -2,9 +2,12 @@
 
 Run: python3 tests/test_config.py   (needs PyYAML)
 """
+import os
 import pathlib
 import re
+import subprocess
 import sys
+import tempfile
 
 import yaml
 
@@ -40,22 +43,48 @@ def test_rollback_tag_is_unique_per_build():
         "a re-run keeps run_number, so the attempt is needed too"
 
 
+def _keepalive():
+    for name, j in JOBS.items():
+        for s in j["steps"]:
+            if "actions/workflows/build.yml/enable" in str(s.get("run", "")):
+                return name, j, s
+    raise AssertionError("no keepalive step")
+
+
+def _run_keepalive(script, state):
+    """Run the step with a fake gh on PATH; return the gh calls it made."""
+    with tempfile.TemporaryDirectory() as d:
+        log = pathlib.Path(d, "calls")
+        gh = pathlib.Path(d, "gh")
+        gh.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{log}"\n'
+            f'case "$*" in *"--jq .state"*) echo "{state}";; esac\n'
+        )
+        gh.chmod(0o755)
+        script = script.replace("${{ github.repository }}", "mtrebilcock/node-base")
+        env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}")
+        subprocess.run(["bash", "-e", "-c", script], env=env, check=True, capture_output=True)
+        return log.read_text().splitlines() if log.exists() else []
+
+
 def test_keepalive_reenables_workflow():
     # Its own job, with no `needs`, so a failed build can't skip it.
-    jobs = [j for j in JOBS.values()
-            if any("actions/workflows/build.yml/enable" in str(s.get("run", "")) for s in j["steps"])]
-    assert jobs, "no keepalive job"
-    job = jobs[0]
-    assert job is not JOBS["build"] and "needs" not in job
+    name, job, step = _keepalive()
+    assert name != "build" and "needs" not in job
     assert job.get("if") == "github.ref == 'refs/heads/main'"
     assert job["permissions"] == {"actions": "write"}
-    for name, j in JOBS.items():
-        if j is not job:
+    for other, j in JOBS.items():
+        if other != name:
             perms = j.get("permissions")
-            assert isinstance(perms, dict), f"{name} needs an explicit permissions map"
-            assert "actions" not in perms, f"{name} should not get actions: write"
-    script = job["steps"][0]["run"]
-    assert "disabled_manually" in script, "don't undo a deliberate manual disable"
+            assert isinstance(perms, dict), f"{other} needs an explicit permissions map"
+            assert "actions" not in perms, f"{other} should not get actions: write"
+    # Behaviour: re-enable unless Matt switched it off by hand.
+    for state, should_enable in [("active", True), ("disabled_inactivity", True),
+                                 ("disabled_manually", False)]:
+        calls = _run_keepalive(step["run"], state)
+        enabled = any(c.startswith("api -X PUT") and c.endswith("/enable") for c in calls)
+        assert enabled == should_enable, f"state {state}: enable called={enabled}"
 
 
 def test_schedule_well_before_app_rebuilds():
