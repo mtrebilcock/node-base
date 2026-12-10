@@ -3,9 +3,22 @@
 Shared Docker base image for Matt's Node apps: `ghcr.io/mtrebilcock/node-base:24`.
 
 - `node:24-alpine` + `libc6-compat openssl tini wget`, `NEXT_TELEMETRY_DISABLED=1`
-- Built by GitHub Actions on push and every Sunday 01:00 Brisbane (security patches)
-- Apps use it with `FROM ghcr.io/mtrebilcock/node-base:24` and rebuild weekly on Sunday 02:00 Brisbane
-- Rollback: every build is also tagged `24-<commit sha>`
+- Built by GitHub Actions on push to main and every Saturday 13:17 Brisbane (security
+  patches), well before the apps rebuild on Sunday 02:00 Brisbane
+- Each build is checked first (`tests/test_config.py` for the workflow, `tests/smoke.sh`
+  for the image) and only `main` publishes. A manual run on another branch tests only
+- tini is installed but not the entrypoint: each app sets `ENTRYPOINT ["/sbin/tini", "--"]`
+  or `init: true` itself
+- The workflow re-enables itself on every run, because GitHub switches off scheduled
+  workflows in public repos after 60 days without a commit
+- Rollback: every build is also tagged `24-<YYYYMMDD>-r<run number>` (unique per build).
+  Pin an app's `FROM` to one of those to go back to that week's image
 
-**To move all apps to a new Node major:** change the `FROM` line here, rename the
-`:24` tags in the workflow, then update `FROM` in each app's Dockerfile.
+**To move all apps to a new Node major:**
+1. Change `NODE_MAJOR` at the top of `.github/workflows/build.yml` (and the `ARG NODE_MAJOR`
+   default in the Dockerfile to match). The tags follow it, so `:24` stops being rebuilt
+   and the new `:<major>` starts.
+2. In each app: change `FROM ghcr.io/mtrebilcock/node-base:24` to the new tag, AND the
+   `node-version` in its CI `actions/setup-node` step, so tests run on the same Node.
+3. Until every app has moved, apps still on `:24` get no more patches. Move them all in
+   the same week, or temporarily build both majors.
