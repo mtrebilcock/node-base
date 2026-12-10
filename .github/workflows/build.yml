@@ -37,7 +37,14 @@ jobs:
       - name: Keepalive
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/build.yml/enable"
+        # Leave it alone if Matt switched it off by hand on purpose.
+        run: |
+          state=$(gh api "repos/${{ github.repository }}/actions/workflows/build.yml" --jq .state)
+          if [ "$state" = "disabled_manually" ]; then
+            echo "Workflow was disabled by hand; not re-enabling."
+          else
+            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/build.yml/enable"
+          fi
 
   test:
     runs-on: ubuntu-latest
@@ -48,7 +55,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Config tests
-        run: python3 -m pip install --quiet "pyyaml==6.0.2" && python3 tests/test_config.py
+        run: python3 -m pip install --quiet "pyyaml==6.0.3" && python3 tests/test_config.py
 
   build:
     needs: test

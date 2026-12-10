@@ -10,7 +10,6 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WF = yaml.safe_load((ROOT / ".github/workflows/build.yml").read_text())
-WF_TEXT = (ROOT / ".github/workflows/build.yml").read_text()
 DOCKERFILE = (ROOT / "Dockerfile").read_text()
 JOBS = WF["jobs"]
 STEPS = JOBS["build"]["steps"]
@@ -52,7 +51,11 @@ def test_keepalive_reenables_workflow():
     assert job["permissions"] == {"actions": "write"}
     for name, j in JOBS.items():
         if j is not job:
-            assert "actions" not in j.get("permissions", {}), f"{name} should not get actions: write"
+            perms = j.get("permissions")
+            assert isinstance(perms, dict), f"{name} needs an explicit permissions map"
+            assert "actions" not in perms, f"{name} should not get actions: write"
+    script = job["steps"][0]["run"]
+    assert "disabled_manually" in script, "don't undo a deliberate manual disable"
 
 
 def test_schedule_well_before_app_rebuilds():
@@ -78,7 +81,8 @@ def test_runs_one_at_a_time():
 def test_config_tests_run_without_write_token():
     test = JOBS["test"]
     assert test["permissions"] == {"contents": "read"}
-    assert "test" in JOBS["build"].get("needs", [])
+    needs = JOBS["build"].get("needs", [])
+    assert "test" in ([needs] if isinstance(needs, str) else needs)
     assert WF.get("permissions") == {}
     run = " ".join(str(s.get("run", "")) for s in test["steps"])
     assert "pyyaml==" in run, "pin PyYAML"
