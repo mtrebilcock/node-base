@@ -12,7 +12,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 WF = yaml.safe_load((ROOT / ".github/workflows/build.yml").read_text())
 WF_TEXT = (ROOT / ".github/workflows/build.yml").read_text()
 DOCKERFILE = (ROOT / "Dockerfile").read_text()
-STEPS = WF["jobs"]["build"]["steps"]
+JOBS = WF["jobs"]
+STEPS = JOBS["build"]["steps"]
 ON = WF.get("on", WF.get(True))  # PyYAML reads a bare `on:` key as True
 
 
@@ -34,16 +35,24 @@ def test_rollback_tag_is_unique_per_build():
         tags = [t.strip() for t in s["with"]["tags"].splitlines() if t.strip()]
         for t in tags:
             assert "github.sha" not in t, "sha tag is overwritten by every scheduled rebuild"
-        assert any("run_number" in t or "steps.tags.outputs.stamp" in t for t in tags), \
-            "need a tag that is unique per build"
-    assert "github.run_number" in WF_TEXT
+        assert any("steps.tags.outputs.stamp" in t for t in tags), "need a tag that is unique per build"
+    stamp = [s for s in STEPS if s.get("id") == "tags"][0]["run"]
+    assert "github.run_number" in stamp and "github.run_attempt" in stamp, \
+        "a re-run keeps run_number, so the attempt is needed too"
 
 
 def test_keepalive_reenables_workflow():
-    assert WF["permissions"].get("actions") == "write"
-    keep = [s for s in STEPS if "actions/workflows/build.yml/enable" in str(s.get("run", ""))]
-    assert keep, "no keepalive step"
-    assert keep[0].get("if") == "github.ref == 'refs/heads/main'"
+    # Its own job, with no `needs`, so a failed build can't skip it.
+    jobs = [j for j in JOBS.values()
+            if any("actions/workflows/build.yml/enable" in str(s.get("run", "")) for s in j["steps"])]
+    assert jobs, "no keepalive job"
+    job = jobs[0]
+    assert job is not JOBS["build"] and "needs" not in job
+    assert job.get("if") == "github.ref == 'refs/heads/main'"
+    assert job["permissions"] == {"actions": "write"}
+    for name, j in JOBS.items():
+        if j is not job:
+            assert "actions" not in j.get("permissions", {}), f"{name} should not get actions: write"
 
 
 def test_schedule_well_before_app_rebuilds():
@@ -52,7 +61,7 @@ def test_schedule_well_before_app_rebuilds():
     minute, hour, dow = int(cron[0]), int(cron[1]), cron[4]
     assert dow == "6"
     assert minute != 0, "on-the-hour schedules are the ones GitHub delays most"
-    assert 16 - hour >= 8
+    assert 16 * 60 - (hour * 60 + minute) >= 8 * 60
 
 
 def test_no_build_record_artifacts():
@@ -62,6 +71,18 @@ def test_no_build_record_artifacts():
 def test_runs_one_at_a_time():
     c = WF.get("concurrency")
     assert c and c.get("cancel-in-progress") is False
+    # Per branch: a test run elsewhere must not replace a pending main run.
+    assert "github.ref" in c["group"]
+
+
+def test_config_tests_run_without_write_token():
+    test = JOBS["test"]
+    assert test["permissions"] == {"contents": "read"}
+    assert "test" in JOBS["build"].get("needs", [])
+    assert WF.get("permissions") == {}
+    run = " ".join(str(s.get("run", "")) for s in test["steps"])
+    assert "pyyaml==" in run, "pin PyYAML"
+    assert "test_config.py" not in " ".join(str(s.get("run", "")) for s in STEPS)
 
 
 def test_node_major_set_in_one_place():

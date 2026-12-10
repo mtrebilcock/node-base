@@ -3,7 +3,8 @@
 #
 # One place for the OS packages every app needs. The Node major is NODE_MAJOR in
 # .github/workflows/build.yml, which passes it in here and also names the tags,
-# so the image tag can never disagree with the Node inside it.
+# so the image tag can't disagree with the Node inside it. Keep the ARG default
+# below the same as the workflow (tests/test_config.py checks).
 # Rebuilt weekly so Alpine/Node security patches land without code changes;
 # each app's own weekly CI rebuild then picks the new base up.
 #

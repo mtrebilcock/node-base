@@ -9,9 +9,11 @@ Shared Docker base image for Matt's Node apps: `ghcr.io/mtrebilcock/node-base:24
   for the image) and only `main` publishes. A manual run on another branch tests only
 - tini is installed but not the entrypoint: each app sets `ENTRYPOINT ["/sbin/tini", "--"]`
   or `init: true` itself
-- The workflow re-enables itself on every run, because GitHub switches off scheduled
+- The workflow re-enables itself on every main run (its own job, so a failed build doesn't
+  skip it), because GitHub switches off scheduled
   workflows in public repos after 60 days without a commit
-- Rollback: every build is also tagged `24-<YYYYMMDD>-r<run number>` (unique per build).
+- Rollback: every build is also tagged `24-<UTC date>-r<run number>.<attempt>`, for
+  example `24-20261212-r14.1` (unique per build).
   Pin an app's `FROM` to one of those to go back to that week's image
 
 **To move all apps to a new Node major:**
