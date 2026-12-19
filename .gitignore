@@ -1,0 +1,5 @@
+# Privacy sweep, 19 Dec 2026
+.env
+.env.*
+!.env.example
+.DS_Store
