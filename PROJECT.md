@@ -18,6 +18,7 @@ Saturday 16:00 UTC (Sunday 02:00 Brisbane) and pick it up. Details in README.md.
   builds in CI. `tests/test_config.py` runs anywhere with PyYAML.
 
 ## Current state
+- 19 Dec 2026: `.gitignore` for `.env` and `.DS_Store` (PR #2), merged, CI green. 15 Dec: Actions pinned to exact commits, Dependabot's first update merged (PR #1).
 - 10 Dec 2026: Ultracode review. Weekly rebuild had been switched off by GitHub since 5 Dec (re-enabled, plus keepalive); unique rollback tags; only main publishes; schedule moved earlier; per-branch concurrency; config + smoke tests in CI.
 
 ### Matt to decide
