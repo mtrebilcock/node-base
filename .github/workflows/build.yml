@@ -3,10 +3,16 @@ name: build
 on:
   push:
     branches: [main]
+    # Every publish gives :24 a new digest, which empties every app's build cache and makes
+    # the NAS download all its layers again. Notes and settings don't change the image.
+    paths-ignore: ["**.md", ".gitignore", ".github/dependabot.yml"]
+  # Same tests, build and smoke test before a merge (Dependabot's action bumps). Never publishes.
+  pull_request:
   schedule:
-    # Sat 03:17 UTC = Sat 13:17 Brisbane. The apps rebuild Sat 16:00 UTC (Sun 02:00
-    # Brisbane); GitHub often starts scheduled runs hours late, so leave a wide gap.
-    - cron: "17 3 * * 6"
+    # Fri 03:17 UTC = Fri 13:17 Brisbane. The apps rebuild Sat 16:00 UTC (Sun 02:00
+    # Brisbane). GitHub starts scheduled runs late (15 hours late on 12 Dec 2026), so the
+    # gap has to be longer than a day.
+    - cron: "17 3 * * 5"
   workflow_dispatch:
 
 env:
@@ -31,6 +37,7 @@ jobs:
   keepalive:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       actions: write
     steps:
@@ -48,6 +55,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -60,6 +68,9 @@ jobs:
   build:
     needs: test
     runs-on: ubuntu-latest
+    # A normal run takes about a minute. A stalled download would otherwise hold up every
+    # later run for GitHub's 6-hour limit.
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -76,7 +87,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build for smoke test
+      - name: Build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -84,30 +95,47 @@ jobs:
           pull: true          # always fetch the latest node:<major>-alpine
           load: true
           build-args: NODE_MAJOR=${{ env.NODE_MAJOR }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           tags: node-base:test
 
       - name: Smoke test
         run: tests/smoke.sh node-base:test "$NODE_MAJOR"
 
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      # Re-running an old run uses its old commit. Without this it would put an old recipe
+      # back on :24. Only the files that shape the image count, so a notes-only commit that
+      # lands during a build (and never builds itself) doesn't stop it publishing.
+      - name: Check main still has this recipe
+        id: newest
         if: github.ref == 'refs/heads/main'
+        run: |
+          git fetch --quiet --depth 1 origin refs/heads/main
+          if git diff --quiet HEAD FETCH_HEAD -- Dockerfile .github/workflows/build.yml; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::main has a newer recipe, so this older build is not published."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.ref == 'refs/heads/main' && steps.newest.outputs.publish == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Only main publishes. A manual run on another branch builds and tests but never
-      # touches the :24 tag every app builds from.
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        if: github.ref == 'refs/heads/main'
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          build-args: NODE_MAJOR=${{ env.NODE_MAJOR }}
-          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          # :<major> moves every week. :<major>-<date>-r<run>.<attempt> is unique per build
-          # and is the rollback tag (scheduled runs reuse the same commit, so a sha tag isn't).
-          tags: |
-            ghcr.io/mtrebilcock/node-base:${{ env.NODE_MAJOR }}
-            ghcr.io/mtrebilcock/node-base:${{ env.NODE_MAJOR }}-${{ steps.tags.outputs.stamp }}
+      # Pushes the very image the smoke test passed. Building again here could pick up a
+      # newer node:<major>-alpine that nothing has tested. Only main publishes: a pull
+      # request or a manual run on another branch never touches the :24 tag.
+      # :<major> moves every week. :<major>-<date>-r<run>.<attempt> is unique per build and
+      # is the rollback tag (scheduled runs reuse the same commit, so a sha tag isn't).
+      # The rollback tag goes first, so :<major> never points at something without one.
+      - name: Publish
+        if: github.ref == 'refs/heads/main' && steps.newest.outputs.publish == 'true'
+        env:
+          IMAGE: ghcr.io/mtrebilcock/node-base
+          STAMP: ${{ steps.tags.outputs.stamp }}
+        run: |
+          for tag in "$NODE_MAJOR-$STAMP" "$NODE_MAJOR"; do
+            docker tag node-base:test "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done

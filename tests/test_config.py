@@ -1,4 +1,4 @@
-"""Checks on build.yml and the Dockerfile for the mistakes the Dec 2026 review found.
+"""Checks on build.yml and the Dockerfile for the mistakes the Dec 2026 reviews found.
 
 Run: python3 tests/test_config.py   (needs PyYAML)
 """
@@ -19,28 +19,105 @@ STEPS = JOBS["build"]["steps"]
 ON = WF.get("on", WF.get(True))  # PyYAML reads a bare `on:` key as True
 
 
-def publish_steps():
-    return [s for s in STEPS if s.get("with", {}).get("push") in (True, "true")]
+ON_MAIN = "github.ref == 'refs/heads/main'"
+
+
+def step(name):
+    return [s for s in STEPS if s.get("name") == name][0]
+
+
+def pushes(s):
+    return "docker push" in str(s.get("run", "")) or s.get("with", {}).get("push") in (True, "true")
 
 
 def test_only_main_publishes():
-    pubs = publish_steps()
-    assert pubs, "no publishing build step"
-    for s in pubs:
-        assert s.get("if") == "github.ref == 'refs/heads/main'", "publish must be gated on main"
+    pubs = [s for s in STEPS if pushes(s)]
+    assert len(pubs) == 1, "exactly one publishing step"
     login = [s for s in STEPS if str(s.get("uses", "")).startswith("docker/login-action")]
-    assert all(s.get("if") == "github.ref == 'refs/heads/main'" for s in login)
+    assert login
+    for s in pubs + login:
+        assert ON_MAIN in s["if"] and "||" not in s["if"], "publish must be gated on main"
+        assert "steps.newest.outputs.publish == 'true'" in s["if"]
+
+
+def test_publishes_the_image_that_was_smoke_tested():
+    # A second build could pick up a newer upstream image that nothing has tested.
+    builds = [s for s in STEPS if str(s.get("uses", "")).startswith("docker/build-push-action")]
+    assert len(builds) == 1, "build once, then push that image"
+    assert builds[0]["with"]["load"] is True and builds[0]["with"]["pull"] is True
+    image = builds[0]["with"]["tags"]
+    assert image in step("Smoke test")["run"]
+    order = [STEPS.index(builds[0]), STEPS.index(step("Smoke test")), STEPS.index(step("Publish"))]
+    assert order == sorted(order)
+    with tempfile.TemporaryDirectory() as d:
+        calls = _run_with_fake("docker", "", step("Publish")["run"], d, {
+            "IMAGE": "ghcr.io/x/node-base", "NODE_MAJOR": "24", "STAMP": "20261222-r19.1"})
+    assert calls == [
+        f"tag {image} ghcr.io/x/node-base:24-20261222-r19.1",
+        "push ghcr.io/x/node-base:24-20261222-r19.1",   # rollback tag first
+        f"tag {image} ghcr.io/x/node-base:24",
+        "push ghcr.io/x/node-base:24",
+    ], calls
 
 
 def test_rollback_tag_is_unique_per_build():
-    for s in publish_steps():
-        tags = [t.strip() for t in s["with"]["tags"].splitlines() if t.strip()]
-        for t in tags:
-            assert "github.sha" not in t, "sha tag is overwritten by every scheduled rebuild"
-        assert any("steps.tags.outputs.stamp" in t for t in tags), "need a tag that is unique per build"
+    assert "steps.tags.outputs.stamp" in step("Publish")["env"]["STAMP"]
+    assert "sha" not in step("Publish")["run"].lower(), \
+        "sha tag is overwritten by every scheduled rebuild"
     stamp = [s for s in STEPS if s.get("id") == "tags"][0]["run"]
     assert "github.run_number" in stamp and "github.run_attempt" in stamp, \
         "a re-run keeps run_number, so the attempt is needed too"
+
+
+def test_old_recipe_is_not_published():
+    """Run the real step in a real clone whose main has moved on."""
+    guard = [s for s in STEPS if s.get("id") == "newest"][0]
+    assert STEPS.index(guard) < STEPS.index(step("Publish"))
+    with tempfile.TemporaryDirectory() as d:
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@t")
+
+        def git(where, *args):
+            subprocess.run(["git", "-C", where, *args], check=True, capture_output=True, env=env)
+
+        origin, clone = f"{d}/origin", f"{d}/clone"
+        pathlib.Path(origin, ".github/workflows").mkdir(parents=True)
+        files = {"Dockerfile": "one", ".github/workflows/build.yml": "one", "README.md": "one"}
+
+        def commit(**change):
+            files.update(change)
+            for name, text in files.items():
+                pathlib.Path(origin, name).write_text(text)
+            git(origin, "add", "-A")
+            git(origin, "commit", "-qm", "x")
+
+        def decision():
+            out = pathlib.Path(d, "out")
+            out.write_text("")
+            subprocess.run(["bash", "-e", "-c", guard["run"]], cwd=clone, check=True,
+                           capture_output=True, env=dict(env, GITHUB_OUTPUT=str(out)))
+            return out.read_text().strip()
+
+        git(d, "init", "-q", "-b", "main", origin)
+        commit()
+        git(d, "clone", "-q", origin, clone)
+        assert decision() == "publish=true", "same commit"
+        commit(**{"README.md": "two"})
+        assert decision() == "publish=true", "a notes-only commit must not block a build"
+        commit(Dockerfile="two")
+        assert decision() == "publish=false", "main has a newer Dockerfile"
+
+
+def _run_with_fake(name, extra, script, d, env):
+    """Run a step with a fake `name` command on PATH; return the calls it made."""
+    log = pathlib.Path(d, "calls")
+    fake = pathlib.Path(d, name)
+    fake.write_text("#!/bin/sh\n" f'echo "$*" >> "{log}"\n' + extra)
+    fake.chmod(0o755)
+    env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}", **env)
+    subprocess.run(["bash", "-e", "-c", script], env=env, check=True, capture_output=True)
+    return log.read_text().splitlines() if log.exists() else []
 
 
 def _keepalive():
@@ -52,20 +129,10 @@ def _keepalive():
 
 
 def _run_keepalive(script, state):
-    """Run the step with a fake gh on PATH; return the gh calls it made."""
     with tempfile.TemporaryDirectory() as d:
-        log = pathlib.Path(d, "calls")
-        gh = pathlib.Path(d, "gh")
-        gh.write_text(
-            "#!/bin/sh\n"
-            f'echo "$*" >> "{log}"\n'
-            f'case "$*" in *"--jq .state"*) echo "{state}";; esac\n'
-        )
-        gh.chmod(0o755)
-        script = script.replace("${{ github.repository }}", "mtrebilcock/node-base")
-        env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}")
-        subprocess.run(["bash", "-e", "-c", script], env=env, check=True, capture_output=True)
-        return log.read_text().splitlines() if log.exists() else []
+        return _run_with_fake(
+            "gh", f'case "$*" in *"--jq .state"*) echo "{state}";; esac\n',
+            script.replace("${{ github.repository }}", "mtrebilcock/node-base"), d, {})
 
 
 def test_keepalive_reenables_workflow():
@@ -88,12 +155,29 @@ def test_keepalive_reenables_workflow():
 
 
 def test_schedule_well_before_app_rebuilds():
-    # Apps rebuild Sat 16:00 UTC. The base must be off the hour and at least 8 h earlier.
-    cron = ON["schedule"][0]["cron"].split()
-    minute, hour, dow = int(cron[0]), int(cron[1]), cron[4]
-    assert dow == "6"
-    assert minute != 0, "on-the-hour schedules are the ones GitHub delays most"
-    assert 16 * 60 - (hour * 60 + minute) >= 8 * 60
+    # Apps rebuild Sat 16:00 UTC. GitHub ran this one 15 h late on 12 Dec 2026, so the base
+    # needs more than a day's head start, off the hour (on-the-hour runs are delayed most).
+    minute, hour, _, _, dow = ON["schedule"][0]["cron"].split()
+    assert int(minute) != 0
+    start = int(dow) * 24 + int(hour) + int(minute) / 60
+    assert 24 < 6 * 24 + 16 - start < 48
+
+
+def test_notes_do_not_republish_the_image():
+    # Each publish is a new digest: every app loses its build cache and the NAS re-downloads.
+    ignored = ON["push"]["paths-ignore"]
+    assert "**.md" in ignored and ".gitignore" in ignored
+    for path in ("Dockerfile", ".github/workflows/build.yml", "tests/smoke.sh"):
+        assert path not in ignored
+
+
+def test_pull_requests_are_checked():
+    assert "pull_request" in ON
+
+
+def test_no_job_can_hang_for_hours():
+    for name, j in JOBS.items():
+        assert j.get("timeout-minutes", 360) <= 15, f"{name} has no short timeout"
 
 
 def test_no_build_record_artifacts():
@@ -123,18 +207,13 @@ def test_node_major_set_in_one_place():
     assert re.search(r"^ARG NODE_MAJOR=" + major + r"$", DOCKERFILE, re.M)
     assert "FROM node:${NODE_MAJOR}-alpine" in DOCKERFILE
     for s in STEPS:
-        w = s.get("with", {})
         if str(s.get("uses", "")).startswith("docker/build-push-action"):
-            assert w.get("build-args") == "NODE_MAJOR=${{ env.NODE_MAJOR }}"
-            for t in [t.strip() for t in w["tags"].splitlines() if t.strip()]:
-                assert not re.search(r":\d", t), f"hard-coded Node major in tag {t}"
+            assert s["with"].get("build-args") == "NODE_MAJOR=${{ env.NODE_MAJOR }}"
+    assert not re.search(r":\d", step("Publish")["run"]), "hard-coded Node major in a tag"
 
 
-def test_smoke_test_runs_before_publish():
-    names = [s.get("name") for s in STEPS]
-    smoke = names.index("Smoke test")
-    first_pub = STEPS.index(publish_steps()[0])
-    assert smoke < first_pub
+def test_smoke_test_checks_the_library_prisma_loads():
+    assert "test -e /usr/lib/libssl.so.3" in (ROOT / "tests/smoke.sh").read_text()
 
 
 if __name__ == "__main__":
