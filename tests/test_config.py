@@ -171,8 +171,16 @@ def test_notes_do_not_republish_the_image():
         assert path not in ignored
 
 
-def test_pull_requests_are_checked():
+def test_pull_requests_are_checked_without_the_right_to_publish():
     assert "pull_request" in ON
+    assert JOBS["build"]["if"] == "github.event_name != 'pull_request'"
+    trial = JOBS["try-image"]
+    assert trial["if"] == "github.event_name == 'pull_request'"
+    assert trial["permissions"] == {"contents": "read"}
+    assert not any(pushes(s) for s in trial["steps"])
+    assert step("Build") in trial["steps"] and step("Smoke test") in trial["steps"]
+    writers = [n for n, j in JOBS.items() if j["permissions"].get("packages") == "write"]
+    assert writers == ["build"]
 
 
 def test_no_job_can_hang_for_hours():
